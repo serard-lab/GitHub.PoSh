@@ -1,6 +1,6 @@
 # FrenchExDev2.GitHub.PoSh
 
-Exports `Get-GitHubPullRequestRebase` and `Invoke-GitHubPullRequestRebase`. Requires PowerShell Core 7.6+ and QuietCli Core >= 0.2.0. The module imports only PowerShell definitions and makes no native or network calls until a command is invoked.
+Exports `Get-GitHubPullRequestRebase` and `Invoke-GitHubPullRequestRebase`, and `Get-GitHubDefaultBranchUpdate` and `Invoke-GitHubDefaultBranchUpdate` for local clones. Requires PowerShell Core 7.7+ and Quietly >= 0.2.0. The module imports only PowerShell definitions and makes no native or network calls until a command is invoked.
 
 Rebases use `gh pr update-branch <url> --rebase`: GitHub performs the rebase and branch update server-side. No local production checkout or Git push is involved, and Git's `--force-with-lease` flag is not passed to gh. See [WHY.md](../WHY.md) for the design rationale and concurrency limits.
 
@@ -8,8 +8,10 @@ Use `-All` (default), `-Org <names>`, `-Repository <owner/name values>` or `-Pul
 
 Invoke additionally supports `-Ask` (wait for y/n per eligible PR) and `-Auto` (no additional prompt, also the default). Combining both throws before any CLI call. Invalid answers are requested again; n returns `Declined`. WhatIf skips both the prompt and mutation.
 
-`src/Transport.ps1` owns bounded QuietCli execution; `Selection.ps1` owns complete discovery; `Policy.ps1` owns independent business decisions and typed reports; `Inspection.ps1` reads current references and immutable comparisons; `Commands.ps1` owns ShouldProcess and one-shot orchestration.
+`src/Transport.ps1` owns bounded Quietly execution; `Selection.ps1` owns complete discovery; `Policy.ps1` owns independent business decisions and typed reports; `Inspection.ps1` reads current references and immutable comparisons; `Commands.ps1` owns ShouldProcess and one-shot orchestration.
 
 Typical decisions: `Eligible`, `UpToDate`, `NotOwned`, `Closed`, `Conflicts`, `Unknown`, `NotRebaseable`, `Error`. Mutation results: `NotAttempted`, `NotApplied`, `ChangedBeforeApply`, `Rebased`, `UpdatedStillBehind`, `Failed`, `AcceptedUnconfirmed`, `EffectUnconfirmed`. Inspect `CommandAccepted`, `EffectConfirmed`, `Reason` and the observed references together. Never infer success solely from a zero exit code or from a CI/review state.
 
-The transport injection seam is private and used only by the companion; no public switch can replace gh with an arbitrary fixture client. No handler claiming general gh support is registered in QuietCli. The module implements only its explicit workflow through direct callbacks.
+`Get-GitHubDefaultBranchUpdate [-Path <working trees>] [-Remote origin]` inspects local clones after merges without changing them: the remote default branch and heads are read with `git ls-remote`, the closed pull requests of each local branch whose remote branch is gone through the REST API. `Invoke-GitHubDefaultBranchUpdate` then fetches with `--prune`, fast-forwards the local default branch (or creates it) and deletes the `Merged` branches. A branch is `Merged` only when a merged pull request had exactly its commit as head, as after a squash merge with automatic head branch deletion. Default branch decisions: `UpToDate`, `NotFetched`, `Behind`, `Ahead`, `Diverged`, `Missing`; only `Behind` and `Missing` change it, never by reset. Branch decisions: `Merged`, `ChangedAfterMerge`, `NotMerged`, `Tracked`, `NotTracked`. Results: `UpToDate`, `FastForwarded`, `Created`, `Deleted`, `Kept`, `NotApplied`, `ChangedBeforeApply`, `Failed`, `EffectUnconfirmed`. The current branch is switched to the default branch before its deletion only when it has no uncommitted changes, and a branch that moved after inspection is not deleted. Only the configured URL of a github.com remote is accepted (`url.<base>.insteadOf` does not change the identity).
+
+The transport injection seam is private and used only by the companion; no public switch can replace gh with an arbitrary fixture client. No handler claiming general gh support is registered in Quietly. The module implements only its explicit workflow through direct callbacks.

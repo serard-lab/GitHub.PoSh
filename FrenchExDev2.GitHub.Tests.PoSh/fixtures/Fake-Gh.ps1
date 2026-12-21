@@ -1,17 +1,19 @@
-#requires -Version 7.6
+#requires -Version 7.7
 <#
 .SYNOPSIS
 Implements the tested subset of gh using isolated JSON state and optional local Git repositories.
 .PARAMETER StatePath
 Owned fixture state file; also owns the adjacent invocation journal.
-.PARAMETER CoreManifest
-Exact QuietCli Core manifest used for local Git commands.
+.PARAMETER CorePath
+Core module file loaded by the parent session; the by-name import here must resolve to it.
 .PARAMETER CliArguments
 Arguments that would otherwise be passed to gh.
 #>
-param([string]$StatePath, [string]$CoreManifest, [Parameter(ValueFromRemainingArguments)][string[]]$CliArguments)
+param([string]$StatePath, [string]$CorePath, [Parameter(ValueFromRemainingArguments)][string[]]$CliArguments)
 $ErrorActionPreference = 'Stop'
-$state = Get-Content -LiteralPath $StatePath -Encoding utf8 -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+# Like the real gh, emit UTF-8 regardless of the console code page; Quietly decodes child output strictly as UTF-8.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$state =Get-Content -LiteralPath $StatePath -Encoding utf8 -Raw | ConvertFrom-Json -AsHashtable -DateKind String
 $journal = "$StatePath.calls.jsonl"
 [void][IO.File]::AppendAllTextAsync($journal, (ConvertTo-Json -InputObject @($CliArguments) -Compress) + "`n", [Text.UTF8Encoding]::new($false)).GetAwaiter().GetResult()
 $calls = @(Get-Content -LiteralPath $journal -Encoding utf8 | ForEach-Object { ,(ConvertFrom-Json $_) })
@@ -27,18 +29,16 @@ if ($state.Mode -eq 'Denied') { [Console]::Error.WriteLine('fixture forbidden');
 function Invoke-LocalGit {
     <#
     .SYNOPSIS
-    Executes bounded Git operations against owned local fixtures through QuietCli.
+    Executes bounded Git operations against owned local fixtures through Quietly.
     .PARAMETER Arguments
     Exact native Git argument vector.
     .PARAMETER AllowFailure
     Returns unsuccessful commands for independent conflict assertions.
     #>
     param([string[]]$Arguments, [switch]$AllowFailure)
-    if (!(Get-Module FrenchExDev2.QuietCli.Core.PoSh)) { Import-Module $CoreManifest -ErrorAction Stop }
-    if ((Get-Module FrenchExDev2.QuietCli.Core.PoSh).Path -ne [IO.Path]::ChangeExtension($CoreManifest, 'psm1')) { throw 'FixtureCorePathMismatch' }
-    $gitManifest = Join-Path (Split-Path (Split-Path $CoreManifest -Parent) -Parent) 'FrenchExDev2.QuietCli.Git.PoSh/FrenchExDev2.QuietCli.Git.PoSh.psd1'
-    if (!(Get-Module FrenchExDev2.QuietCli.Git.PoSh)) { Import-Module $gitManifest -ErrorAction Stop }
-    if ((Get-Module FrenchExDev2.QuietCli.Git.PoSh).Path -ne [IO.Path]::ChangeExtension($gitManifest, 'psm1')) { throw 'FixtureGitModulePathMismatch' }
+    if (!(Get-Module Quietly)) { Import-Module Quietly -MinimumVersion 0.2.0 -ErrorAction Stop }
+    if ((Get-Module Quietly).Path -ne $CorePath) { throw 'FixtureCorePathMismatch' }
+    if (!(Get-Module Quietly.Git)) { Import-Module Quietly.Git -MinimumVersion 0.2.0 -ErrorAction Stop }
     $diagnostics = [Text.StringBuilder]::new()
     $result = quiet -AsObject -FilePath git -ArgumentList $Arguments -Environment $state.GitEnvironment -Data @{ Out = [Text.StringBuilder]::new(); Err = $diagnostics } -Output {
         param($event, $runtime)
@@ -103,6 +103,16 @@ if ($operation -match '^pr update-branch ') {
         $items += @{ html_url = "https://github.com/$($state.Repository)/pull/$number" }
     }
     $value = @{ total_count = $count; incomplete_results = ($state.Mode -eq 'Incomplete'); items = $items }
+} elseif ($CliArguments[-1] -match '^repos/([^/]+/[^/]+)/pulls\?state=closed&head=([^&]+)&per_page=100$') {
+    if ($Matches[1] -cne $state.Repository) { throw "UnexpectedFixtureRepository: $($Matches[1])" }
+    $label = [Uri]::UnescapeDataString($Matches[2])
+    $value = @()
+    if ($state.ContainsKey('ClosedPulls') -and $state.ClosedPulls.ContainsKey($label)) { $value = @($state.ClosedPulls[$label]) }
+    # LocalSyncMoved: the local branch moves while the second inspection reads the pull requests
+    $pullReads = @($calls | Where-Object { ($_ -join ' ') -match 'pulls\?state=closed' }).Count
+    if ($state.Mode -eq 'LocalSyncMoved' -and $pullReads -eq 2) {
+        $null = Invoke-LocalGit @('-C', $state.LocalWork, 'commit', '--allow-empty', '-m', 'Concurrent local commit')
+    }
 } elseif ($CliArguments[-1] -match '/pulls/(\d+)$') {
     $number = [int]$Matches[1]
     if ($state.Mode -eq 'VerifyFail' -and $mutations -gt 0) { exit 1 }

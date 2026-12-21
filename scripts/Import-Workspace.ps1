@@ -1,19 +1,18 @@
-#requires -Version 7.6
+#requires -Version 7.7
 <#
 .SYNOPSIS
-Imports the exact selected Core and both sibling projects without rebuilding or installing anything.
-.PARAMETER CoreManifest
-Explicit Core manifest; defaults to the selected sibling QuietCli checkout.
+Imports Quietly by module name and both sibling projects without rebuilding or installing anything.
+.DESCRIPTION
+Quietly is resolved through PSModulePath. The directory that contains the
+Quietly module folder must already be on PSModulePath.
 #>
 [CmdletBinding()]
-param([string]$CoreManifest = (Join-Path $PSScriptRoot '../../QuietCliEcosystem/FrenchExDev2.QuietCli.PoSh/FrenchExDev2.QuietCli.Core.PoSh/FrenchExDev2.QuietCli.Core.PoSh.psd1'))
+param()
 $ErrorActionPreference = 'Stop'
-$CoreManifest = [IO.Path]::GetFullPath($CoreManifest)
-$expected = [IO.Path]::ChangeExtension($CoreManifest, 'psm1')
-$loaded = Get-Module FrenchExDev2.QuietCli.Core.PoSh
-if ($loaded -and $loaded.Path -ne $expected) { throw 'DifferentCoreAlreadyLoaded: start a fresh PowerShell process.' }
-if (!$loaded) { Import-Module $CoreManifest -ErrorAction Stop }
-if ((Get-Module FrenchExDev2.QuietCli.Core.PoSh).Path -ne $expected) { throw 'SelectedCorePathMismatch' }
+$minimum = [version]'0.2.0'
+$loaded = Get-Module Quietly
+if ($loaded -and $loaded.Version -lt $minimum) { throw 'OlderCoreAlreadyLoaded: start a fresh PowerShell process.' }
+if (!$loaded) { Import-Module Quietly -MinimumVersion $minimum -ErrorAction Stop }
 $root = Split-Path $PSScriptRoot -Parent
 Import-Module (Join-Path $root 'FrenchExDev2.GitHub.PoSh/FrenchExDev2.GitHub.PoSh.psd1') -ErrorAction Stop
 Import-Module (Join-Path $root 'FrenchExDev2.GitHub.Tests.PoSh/FrenchExDev2.GitHub.Tests.PoSh.psd1') -ErrorAction Stop

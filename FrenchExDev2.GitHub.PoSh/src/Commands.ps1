@@ -23,6 +23,116 @@ function Get-GitHubPullRequestRebase {
     foreach ($identity in $identities) { Read-GitHubRebaseReport $identity $session }
 }
 
+function Get-GitHubDefaultBranchUpdate {
+    <#
+    .SYNOPSIS
+    Inspects local working trees after pull requests were merged, without changing them.
+    .DESCRIPTION
+    Compares the local default branch with the remote one (read with git ls-remote) and classifies every
+    other local branch. A branch whose remote branch is gone is Merged when a merged pull request had
+    exactly its commit as head, as after a squash merge with automatic head branch deletion.
+    .PARAMETER Path
+    Directories inside the working trees; the current directory by default.
+    .PARAMETER Remote
+    Remote pointing to the github.com repository; origin by default.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)][Alias('FullName')][ValidateNotNullOrEmpty()][string[]]$Path = '.',
+        [ValidateNotNullOrEmpty()][string]$Remote = 'origin'
+    )
+    process { foreach ($item in $Path) { Read-GitHubDefaultBranchReport $item $Remote } }
+}
+
+function Invoke-GitHubDefaultBranchUpdate {
+    <#
+    .SYNOPSIS
+    Updates local working trees after pull requests were merged: fetch, fast-forward the default branch, delete merged branches.
+    .DESCRIPTION
+    Fetches the remote with pruning, then fast-forwards the local default branch (or creates it). A local
+    default branch with commits the remote does not have is never reset. Deletes only the Merged branches
+    (see Get-GitHubDefaultBranchUpdate), after checking that they did not move since inspection; when the
+    current branch is one of them, switches to the default branch first, provided there are no uncommitted
+    changes.
+    .PARAMETER Path
+    Directories inside the working trees; the current directory by default.
+    .PARAMETER Remote
+    Remote pointing to the github.com repository; origin by default.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    param(
+        [Parameter(Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)][Alias('FullName')][ValidateNotNullOrEmpty()][string[]]$Path = '.',
+        [ValidateNotNullOrEmpty()][string]$Remote = 'origin'
+    )
+    process {
+        foreach ($item in $Path) {
+            $report = Read-GitHubDefaultBranchReport $item $Remote
+            if ($report.Decision -eq 'Error') { $report; continue }
+            if ($PSCmdlet.ShouldProcess($report.Path, "Fetch $Remote, pruning deleted branches")) {
+                $fetch = Invoke-GitCli @('fetch', '--prune', $Remote) $report.Path
+                if (!$fetch.Success) {
+                    $report.Result = 'Failed'; $report.Reason = "Fetch did not succeed ($($fetch.Outcome)); nothing changed. $($fetch.Diagnostic)"; $report; continue
+                }
+                # Follows a default branch renamed on GitHub; refs/remotes/<remote>/HEAD only
+                $null = Invoke-GitCli @('remote', 'set-head', $Remote, '--auto') $report.Path
+                $report = Read-GitHubDefaultBranchReport $item $Remote
+                $report.Fetched = $true
+                if ($report.Decision -eq 'Error') { $report; continue }
+            }
+            $directory = $report.Path; $default = $report.DefaultBranch
+            $report.PreviousLocalSha = $report.LocalSha
+            $update = $null; $success = 'NotAttempted'
+            if ($report.Decision -eq 'UpToDate') { $report.Result = 'UpToDate' }
+            elseif ($report.Decision -eq 'Missing') {
+                if ($PSCmdlet.ShouldProcess($default, "Create the local branch at $($report.RemoteSha), tracking $Remote/$default")) {
+                    $update = Invoke-GitCli @('branch', '--track', $default, "$Remote/$default") $directory; $success = 'Created'
+                } else { $report.Result = 'NotApplied' }
+            } elseif ($report.Decision -eq 'Behind') {
+                if ($PSCmdlet.ShouldProcess($default, "Fast-forward from $($report.LocalSha) to $($report.RemoteSha)")) {
+                    $update = if ($report.CurrentBranch -ceq $default) { Invoke-GitCli @('merge', '--ff-only', $report.RemoteSha) $directory }
+                    else { Invoke-GitCli @('update-ref', '-m', "fast-forward to $Remote/$default", "refs/heads/$default", $report.RemoteSha, $report.LocalSha) $directory }
+                    $success = 'FastForwarded'
+                } else { $report.Result = 'NotApplied' }
+            } elseif ($report.Decision -eq 'NotFetched') { $report.Result = 'NotApplied' }
+            else {
+                $report.Result = 'Kept'; $report.Reason = "$($report.Decision): the local branch has commits that $Remote/$default does not have; nothing changed."
+            }
+            if ($update) {
+                $observed = Invoke-GitCli @('rev-parse', '--verify', '--quiet', "refs/heads/$default") $directory
+                $report.LocalSha = if ($observed.Success) { $observed.Value.Trim() } else { $null }
+                if (!$update.Success) { $report.Result = 'Failed'; $report.Reason = "Update did not succeed ($($update.Outcome)); no retry was attempted. $($update.Diagnostic)" }
+                elseif ($report.LocalSha -ceq $report.RemoteSha) { $report.Result = $success }
+                else { $report.Result = 'EffectUnconfirmed'; $report.Reason = 'Command accepted; the branch does not point to the remote commit.' }
+            }
+            foreach ($branch in $report.Branches) {
+                if ($branch.Decision -ne 'Merged') { $branch.Result = 'Kept'; continue }
+                $current = $branch.Name -ceq $report.CurrentBranch
+                if ($current -and !$report.Clean) {
+                    $branch.Result = 'Kept'; $branch.Reason = 'CurrentBranchHasChanges: commit or stash them, then run again.'; continue
+                }
+                $action = "Delete the local branch, merged by pull request #$($branch.PullRequest)"
+                if ($current) { $action = "Switch to $default, then d$($action.Substring(1))" }
+                if (!$PSCmdlet.ShouldProcess($branch.Name, $action)) { $branch.Result = 'NotApplied'; continue }
+                if ($current) {
+                    $switch = Invoke-GitCli @('switch', $default) $directory
+                    if (!$switch.Success) { $branch.Result = 'Failed'; $branch.Reason = "Switch to $default did not succeed ($($switch.Outcome)). $($switch.Diagnostic)"; continue }
+                    $report.CurrentBranch = $default
+                }
+                $before = Invoke-GitCli @('rev-parse', '--verify', '--quiet', "refs/heads/$($branch.Name)") $directory
+                if (!$before.Success -or $before.Value.Trim() -cne $branch.Sha) {
+                    $branch.Result = 'ChangedBeforeApply'; $branch.Reason = 'The branch moved after inspection; inspect again before deleting.'; continue
+                }
+                $delete = Invoke-GitCli @('branch', '-D', $branch.Name) $directory
+                $gone = !(Invoke-GitCli @('rev-parse', '--verify', '--quiet', "refs/heads/$($branch.Name)") $directory).Success
+                $branch.Result = if ($delete.Success -and $gone) { 'Deleted' } elseif ($gone) { 'EffectUnconfirmed' } else { 'Failed' }
+                if ($branch.Result -ne 'Deleted') { $branch.Reason = "Deletion: $($delete.Outcome). $($delete.Diagnostic)" }
+            }
+            $report.ObservedAt = [DateTimeOffset]::UtcNow
+            $report
+        }
+    }
+}
+
 function Invoke-GitHubPullRequestRebase {
     <#
     .SYNOPSIS

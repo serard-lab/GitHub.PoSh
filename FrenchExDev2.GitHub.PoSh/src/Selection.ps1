@@ -10,6 +10,25 @@ function ConvertTo-GitHubPullRequestIdentity {
     [pscustomobject]@{ Repository = "$($Matches[1])/$($Matches[2])"; Number = [long]$Matches[3]; Url = $Url.TrimEnd('/') }
 }
 
+function Resolve-GitHubLocalRepository {
+    <#
+    .SYNOPSIS
+    Resolves a local working tree and the GitHub repository its remote points to.
+    .PARAMETER Path
+    Any directory inside the working tree.
+    .PARAMETER Remote
+    Remote name; its configured URL must be a github.com repository.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Remote)
+    if ($Remote -notmatch '^[A-Za-z0-9_.-]+$') { throw "InvalidRemote: $Remote" }
+    $directory = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+    $root = [IO.Path]::GetFullPath((Get-GitValue @('rev-parse', '--show-toplevel') $directory))
+    # The configured URL, not get-url: url.<base>.insteadOf rewriting must not change the identity
+    $url = Get-GitValue @('config', '--get', "remote.$Remote.url") $root
+    if ($url -notmatch '^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$') { throw "NotAGitHubRemote: $url" }
+    [pscustomobject]@{ Path = $root; Remote = $Remote; RemoteUrl = $url; Owner = $Matches[1]; Repository = "$($Matches[1])/$($Matches[2])" }
+}
+
 function Find-GitHubPullRequests {
     <#
     .SYNOPSIS

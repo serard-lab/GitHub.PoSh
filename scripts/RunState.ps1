@@ -41,3 +41,89 @@ function Write-GitHubRunSummary {
     if ($State.Error) { $lines += $State.Error }
     [void][IO.File]::WriteAllTextAsync((Join-Path $Directory 'summary.txt'), (($lines -join "`n") -replace "`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false)).GetAwaiter().GetResult()
 }
+
+function Invoke-GitHubMonitoredRun {
+    <#
+    .SYNOPSIS
+    Starts one worker in the background with a visible, automatically closing local monitor and saves every terminal state.
+    .PARAMETER WorkerScript
+    Worker script; it receives -RunDirectory plus WorkerArguments and owns status.json while it runs.
+    .PARAMETER WorkerArguments
+    Additional quoted worker arguments.
+    .PARAMETER Kind
+    Report family under the temporary directory: tests or mutation.
+    .PARAMETER Task
+    Task name shown by the monitor when the worker saved no status.
+    .PARAMETER RunDirectory
+    New report directory outside the checkout; generated when empty.
+    .PARAMETER Headless
+    CI-only mode; local Windows runs always display the monitor.
+    .PARAMETER TimeoutSeconds
+    Hard whole-run limit.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$WorkerScript, [string[]]$WorkerArguments = @(),
+        [Parameter(Mandatory)][ValidateSet('tests', 'mutation')][string]$Kind, [Parameter(Mandatory)][string]$Task,
+        [string]$RunDirectory, [switch]$Headless, [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+    $root = Split-Path $PSScriptRoot -Parent
+    if ($Headless -and $env:CI -ne 'true') { throw 'HeadlessIsReservedForCI' }
+    if (!$Headless -and !$IsWindows) { throw 'Local runs require a Windows visible monitor; use the CI workflow for Linux.' }
+    if (!$RunDirectory) {
+        $identity = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($root))).Substring(0, 12).ToLowerInvariant()
+        $RunDirectory = Join-Path ([IO.Path]::GetTempPath()) ('GitHubEcosystem/' + $identity + '/' + $Kind + '/' + [guid]::NewGuid().ToString('N'))
+    }
+    $RunDirectory = [IO.Path]::GetFullPath($RunDirectory)
+    $relative = [IO.Path]::GetRelativePath($root, $RunDirectory)
+    if (!$relative.StartsWith('..') -and ![IO.Path]::IsPathRooted($relative)) { throw 'ReportsMustBeOutsideCheckout' }
+    if (Test-Path -LiteralPath $RunDirectory) { throw 'RunDirectoryAlreadyExists' }
+    [void][IO.Directory]::CreateDirectory($RunDirectory)
+    $runner = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+    $monitorScript = Join-Path $PSScriptRoot 'Watch-Tests.ps1'
+    $arguments = @('-File', ('"' + $WorkerScript + '"'), '-RunDirectory', ('"' + $RunDirectory + '"')) + $WorkerArguments
+    $options = @{ FilePath = $runner; ArgumentList = $arguments; PassThru = $true; RedirectStandardOutput = (Join-Path $RunDirectory 'stdout.log'); RedirectStandardError = (Join-Path $RunDirectory 'stderr.log') }
+    if ($IsWindows) { $options.WindowStyle = 'Hidden' }
+    $worker = Start-Process @options
+    $monitor = $null
+    "Reports: $RunDirectory"
+    "Monitor: pwsh -File `"$monitorScript`" -RunDirectory `"$RunDirectory`""
+    try {
+        if (!$Headless) { $monitor = Start-Process $runner -WindowStyle Normal -ArgumentList @('-File', ('"' + $monitorScript + '"'), '-RunDirectory', ('"' + $RunDirectory + '"')) -PassThru }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (!$worker.HasExited -and $clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+            if ($monitor -and $monitor.HasExited) { $monitor = Start-Process $runner -WindowStyle Normal -ArgumentList @('-File', ('"' + $monitorScript + '"'), '-RunDirectory', ('"' + $RunDirectory + '"')) -PassThru }
+            [void][Threading.Tasks.Task]::Delay(500).GetAwaiter().GetResult()
+        }
+        if (!$worker.HasExited) { $worker.Kill($true); $worker.WaitForExit() }
+        $statusPath = Join-Path $RunDirectory 'status.json'
+        $state = if (Test-Path $statusPath) { Get-Content $statusPath -Encoding utf8 -Raw | ConvertFrom-Json -AsHashtable } else { @{ StartedUtc = [DateTimeOffset]::UtcNow; Passed = 0; Failed = 0; Project = 'FrenchExDev2.GitHub.Tests.PoSh'; Task = $Task; Workspace = $root; ProjectDirectory = (Join-Path $root 'FrenchExDev2.GitHub.Tests.PoSh'); ProcessId = $worker.Id; Platform = [Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier } }
+        if ($state.State -notin @('Success', 'Failed', 'Crash')) {
+            $state.State = if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { 'Timeout' } else { 'Crash' }
+            $state.FinishedUtc = [DateTimeOffset]::UtcNow
+            $state.Error = 'Worker terminated without a normal summary; inspect stdout.log, stderr.log and the saved reports.'
+            Write-GitHubRunJson (Join-Path $RunDirectory 'summary.json') @{ State = $state }
+            Write-GitHubRunSummary $RunDirectory $state
+            Write-GitHubRunJson $statusPath $state
+        }
+        $state | Select-Object State, Passed, Failed
+        if ($state.State -ne 'Success') { throw "$Task failed: $RunDirectory" }
+    } catch {
+        $failure = $_
+        if (!$worker.HasExited) { $worker.Kill($true); $worker.WaitForExit() }
+        $statusPath = Join-Path $RunDirectory 'status.json'
+        if (Test-Path $statusPath) {
+            $saved = Get-Content $statusPath -Encoding utf8 -Raw | ConvertFrom-Json -AsHashtable
+            if ($saved.State -notin @('Success', 'Failed', 'Crash', 'Timeout', 'Cancelled')) {
+                $saved.State = if ($failure.Exception -is [Management.Automation.PipelineStoppedException]) { 'Cancelled' } else { 'Crash' }
+                $saved.FinishedUtc = [DateTimeOffset]::UtcNow; $saved.Error = $failure.ToString()
+                Write-GitHubRunJson (Join-Path $RunDirectory 'summary.json') @{ State = $saved }
+                Write-GitHubRunSummary $RunDirectory $saved
+                Write-GitHubRunJson $statusPath $saved
+            }
+        }
+        throw
+    } finally {
+        if (!$worker.HasExited) { $worker.Kill($true); $worker.WaitForExit() }
+        if ($monitor -and !$monitor.HasExited) { $null = $monitor.WaitForExit(3000); if (!$monitor.HasExited) { $monitor.CloseMainWindow() | Out-Null } }
+    }
+}
