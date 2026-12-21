@@ -1,0 +1,93 @@
+name: Prepare the GitHub workspace
+description: >-
+  Checks out the Quietly dependency (serard-lab/Quietly, main by default) next to this repository
+  (checked out at ./github-module), records the resolved commit, selects the pinned PowerShell 7.7 host,
+  builds Quietly's compiled outputs and puts Quietly and Quietly.Git on PSModulePath for every later step.
+  With test-tools, also prepares the checksum-pinned Pester 6.3.0 and PSMutant 0.9.2 in an isolated cache
+  (no global installation) and puts it on PSModulePath.
+inputs:
+  quietly-ref:
+    description: serard-lab/Quietly branch or 40-character commit containing Quietly >= 0.2.0; main when empty.
+    required: false
+    default: ''
+  test-tools:
+    description: "'true' to also prepare Pester and PSMutant."
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Select the Quietly dependency reference
+      id: dependency
+      shell: pwsh
+      env:
+        QUIETLY_REF: ${{ inputs.quietly-ref }}
+      run: |
+        $ref = if ([string]::IsNullOrWhiteSpace($env:QUIETLY_REF)) { 'main' } else { $env:QUIETLY_REF.Trim() }
+        if ($ref -notmatch '^([0-9a-f]{40}|[A-Za-z0-9][A-Za-z0-9._/-]{0,199})$' -or $ref -match '\.\.|//|/$|\.lock$') { throw "InvalidQuietlyReference: $ref" }
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('ref=' + $ref) -Encoding utf8
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: serard-lab/Quietly
+        ref: ${{ steps.dependency.outputs.ref }}
+        persist-credentials: false
+        path: quietly
+    # A branch moves: the exact commit is recorded so every run names the Quietly it qualified against.
+    - name: Require the Quietly module layout
+      shell: pwsh
+      env:
+        QUIETLY_REF: ${{ steps.dependency.outputs.ref }}
+      run: |
+        $commit = (git -C ./quietly rev-parse HEAD).Trim()
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Quietly: serard-lab/Quietly ``$env:QUIETLY_REF`` at ``$commit``" -Encoding utf8
+        [IO.File]::AppendAllText($env:GITHUB_ENV, 'QUIETLY_COMMIT=' + $commit + "`n", [Text.UTF8Encoding]::new($false))
+        foreach ($manifest in @('src/Core/src/Quietly/Quietly.psd1', 'src/Git/src/Quietly.Git/Quietly.Git.psd1')) {
+          if (!(Test-Path -LiteralPath (Join-Path ./quietly $manifest))) { throw "QuietlyLayoutMissing: serard-lab/Quietly $env:QUIETLY_REF ($commit) has no $manifest. Merge the Quietly rename into that branch or set QUIETLY_REVISION to a reference that contains it." }
+        }
+    # The runner's preinstalled pwsh is older than the PowerShell 7.7 this workspace and Quietly require.
+    # The dependency's checksum-pinned host lock selects the version; every later pwsh step resolves it first on PATH.
+    - name: Prepare the pinned PowerShell 7.7 host
+      shell: pwsh
+      run: |
+        $hostInfo = ./quietly/scripts/Initialize-PowerShellHost.ps1 -Channel stable -RuntimeIdentifier ([Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier) -OutputDirectory (Join-Path $env:RUNNER_TEMP 'powershell-host') -WorkspaceRoot ./quietly -ArchiveCacheDirectory (Join-Path $env:RUNNER_TEMP 'powershell-host-archives') -Confirm:$false
+        if ([version]($hostInfo.Version -replace '-.*$') -lt [version]'7.7.0') { throw ('PowerShellHostTooOld: ' + $hostInfo.Version) }
+        [IO.File]::AppendAllText($env:GITHUB_PATH, $hostInfo.Directory + "`n", [Text.UTF8Encoding]::new($false))
+    - name: Require PowerShell 7.7
+      shell: pwsh
+      run: |
+        if ($PSVersionTable.PSVersion -lt [version]'7.7.0') { throw ('PowerShellHostNotSelected: ' + $PSVersionTable.PSVersion) }
+        $PSVersionTable.PSVersion.ToString()
+    - uses: actions/setup-dotnet@v4
+      with:
+        global-json-file: quietly/global.json
+        dotnet-quality: preview
+    - name: Prepare the explicitly selected Quietly dependency
+      shell: pwsh
+      run: |
+        ./github-module/scripts/Initialize-CiDependency.ps1 -QuietlyRoot ./quietly
+        $separator = [IO.Path]::PathSeparator
+        $modules = (Resolve-Path ./quietly/src/Core/src).Path + $separator + (Resolve-Path ./quietly/src/Git/src).Path
+        [IO.File]::AppendAllText($env:GITHUB_ENV, 'GITHUB_WORKSPACE_MODULES=' + $modules + "`n", [Text.UTF8Encoding]::new($false))
+    # The qualification parses this repository's workflows and actions with powershell-yaml.
+    - name: Prepare the pinned powershell-yaml
+      shell: pwsh
+      run: |
+        $version = '0.4.12'; $sha256 = 'D4602BC7A4A093766520422D53CA8B09ACDE162286FAE11E2EE6C8EDFEA07810'
+        $root = Join-Path $env:RUNNER_TEMP 'yaml-modules'; $module = Join-Path $root 'powershell-yaml'
+        [void][IO.Directory]::CreateDirectory($module)
+        $client = [Net.Http.HttpClient]::new(); $client.Timeout = [TimeSpan]::FromMinutes(5)
+        try { $bytes = $client.GetByteArrayAsync("https://www.powershellgallery.com/api/v2/package/powershell-yaml/$version").GetAwaiter().GetResult() } finally { $client.Dispose() }
+        if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -cne $sha256) { throw 'PowerShellYamlChecksumMismatch' }
+        $archive = Join-Path $root "powershell-yaml.$version.nupkg"
+        [IO.File]::WriteAllBytes($archive, $bytes)
+        [IO.Compression.ZipFile]::ExtractToDirectory($archive, $module, $true)
+        if ((Import-PowerShellDataFile (Join-Path $module 'powershell-yaml.psd1')).ModuleVersion -ne $version) { throw 'PowerShellYamlLayoutMismatch' }
+        [IO.File]::AppendAllText($env:GITHUB_ENV, 'GITHUB_WORKSPACE_MODULES=' + $env:GITHUB_WORKSPACE_MODULES + [IO.Path]::PathSeparator + $root + "`n", [Text.UTF8Encoding]::new($false))
+    - name: Prepare the pinned Pester and PSMutant
+      if: inputs.test-tools == 'true'
+      shell: pwsh
+      run: |
+        $tools = ./quietly/scripts/Initialize-TestTools.ps1 -Tool pester,psmutant -OutputDirectory (Join-Path $env:RUNNER_TEMP 'test-tools') -Confirm:$false
+        foreach ($manifest in @($tools.PesterModulePath, $tools.PSMutantModulePath)) { if (!$manifest -or !(Test-Path -LiteralPath $manifest)) { throw "TestToolMissing: $manifest" } }
+        $separator = [IO.Path]::PathSeparator
+        [IO.File]::AppendAllText($env:GITHUB_ENV, 'GITHUB_WORKSPACE_MODULES=' + $env:GITHUB_WORKSPACE_MODULES + $separator + $tools.Directory + "`n", [Text.UTF8Encoding]::new($false))

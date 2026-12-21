@@ -5,6 +5,7 @@ on:
       - 'FrenchExDev2.GitHub.PoSh/**'
       - 'scripts/**'
       - '.github/workflows/**'
+      - '.github/actions/**'
       - '*.psd1'
       - '.gitattributes'
       - '.editorconfig'
@@ -13,6 +14,7 @@ on:
       - 'FrenchExDev2.GitHub.PoSh/**'
       - 'scripts/**'
       - '.github/workflows/**'
+      - '.github/actions/**'
       - '.gitattributes'
       - '.editorconfig'
 permissions:

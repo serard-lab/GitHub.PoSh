@@ -1,5 +1,5 @@
 # Displays read-only test progress in a dedicated resizing window.
-#requires -Version 7.6
+#requires -Version 7.7
 <#
 .SYNOPSIS
 Read-only resizing monitor; closes automatically after a saved terminal result.
@@ -19,6 +19,25 @@ function Read-RunState {
     $stream=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
     try{return $reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose();$stream.Dispose()}
+}
+function Read-LogTail {
+    <#
+    .SYNOPSIS
+    Returns the last non-empty line of a log another process is still writing, without ANSI sequences.
+    .PARAMETER Path
+    Owned run log path.
+    #>
+    param([string]$Path)
+    if(!(Test-Path -LiteralPath $Path)){return $null}
+    try{
+        $stream=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try{
+            $start=[Math]::Max(0,$stream.Length-8192);[void]$stream.Seek($start,[IO.SeekOrigin]::Begin)
+            $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8);$text=$reader.ReadToEnd()
+        }finally{$stream.Dispose()}
+    }catch{return $null}
+    $last=@($text -split "`r?`n"|ForEach-Object{[regex]::Replace($_,'\x1B\[[0-?]*[ -/]*[@-~]','').Trim()}|Where-Object{$_})|Select-Object -Last 1
+    return $last
 }
 function Get-DisplayWidth {
     <#
@@ -86,7 +105,9 @@ try{
                 foreach($row in $rows){$cells=for($i=0;$i -lt 6;$i++){Fit-Cell ([string]$row[$i]) $columns[$i] -Right:($rowNumber -gt 0 -and $i -ge 2)};$rowNumber++;$lines.Add((Fit-Cell ('|'+($cells -join '|')+'|') $width))}
                 $lines.Add((Fit-Cell ('└'+(($columns|ForEach-Object{'─'*$_}) -join '┴')+'┘') $width))
             }else{$lines.Add((Fit-Cell "$($state.Platform) | $($state.State) | $duration | PID $($state.ProcessId)" $width));$lines.Add((Fit-Cell "Passed $($state.Passed) | Failed $($state.Failed)" $width))}
-            $lines.Add((Fit-Cell $state.Case $width));$lines.Add((Fit-Cell "Rapport : $RunDirectory" $width))
+            $lines.Add((Fit-Cell $state.Case $width))
+            if($state.State -eq 'Running' -and $state.PSObject.Properties['ProgressLog'] -and $state.ProgressLog){$tail=Read-LogTail (Join-Path $RunDirectory $state.ProgressLog);if($tail){$lines.Add((Fit-Cell $tail $width))}}
+            $lines.Add((Fit-Cell "Rapport : $RunDirectory" $width))
             if($state.Error){$lines.Add((Fit-Cell $state.Error $width))}
             if($interactive){[Console]::SetCursorPosition(0,0);foreach($line in $lines|Select-Object -First $height){[Console]::WriteLine($line)}}else{$lines|ForEach-Object{[Console]::WriteLine($_)}}
             $terminal=$state.State -in @('Success','Failed','Crash','Timeout','Cancelled')

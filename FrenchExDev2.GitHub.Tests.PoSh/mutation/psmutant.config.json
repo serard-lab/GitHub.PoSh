@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Fortigi/PSMutant/main/schemas/v1/config.schema.json",
+  "_comment": "Template read by scripts/Invoke-MutationWorker.ps1, which writes the effective copy (absolute report paths, run deadline) into the run directory outside the checkout. Paths are relative to the workspace root.",
+  "mutate": [
+    "FrenchExDev2.GitHub.PoSh/src/Commands.ps1",
+    "FrenchExDev2.GitHub.PoSh/src/Inspection.ps1",
+    "FrenchExDev2.GitHub.PoSh/src/Policy.ps1",
+    "FrenchExDev2.GitHub.PoSh/src/Selection.ps1",
+    "FrenchExDev2.GitHub.PoSh/src/Transport.ps1"
+  ],
+  "_tests": "Each source file maps only to the suites that execute it: Properties calls the decision and identity functions directly, Protocol drives the gh fixture, RealGit and LocalUpdate run real Git.",
+  "tests": {
+    "FrenchExDev2.GitHub.PoSh/src/Commands.ps1": [
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Protocol.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/RealGit.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/LocalUpdate.Tests.ps1"
+    ],
+    "FrenchExDev2.GitHub.PoSh/src/Inspection.ps1": [
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Protocol.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/RealGit.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/LocalUpdate.Tests.ps1"
+    ],
+    "FrenchExDev2.GitHub.PoSh/src/Policy.ps1": [
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Properties.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Protocol.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/LocalUpdate.Tests.ps1"
+    ],
+    "FrenchExDev2.GitHub.PoSh/src/Selection.ps1": [
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Properties.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Protocol.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/LocalUpdate.Tests.ps1"
+    ],
+    "FrenchExDev2.GitHub.PoSh/src/Transport.ps1": [
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/Protocol.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/RealGit.Tests.ps1",
+      "FrenchExDev2.GitHub.Tests.PoSh/pester/LocalUpdate.Tests.ps1"
+    ]
+  },
+  "_operators": "The four defaults plus ConditionForcing and ComparisonOperator, which reach the guards the former hand-written catalogue targeted (if conditions, ShouldProcess, -ceq/-cne leases).",
+  "operators": [
+    "BinaryOperator",
+    "BooleanLiteral",
+    "NumberLiteral",
+    "NegationRemoval",
+    "ConditionForcing",
+    "ComparisonOperator"
+  ],
+  "coveredLinesOnly": true,
+  "sandboxSubtrees": [
+    "FrenchExDev2.GitHub.PoSh",
+    "FrenchExDev2.GitHub.Tests.PoSh"
+  ],
+  "workers": 4,
+  "_thresholds": "break 100: every mutant on a covered line must be killed. A mutant that provably cannot change behaviour is declared in equivalents (file:function:description -> reason) or with a '# PSMutant-Equivalent:' comment above its line; PSMutant fails the run if a declaration is killed or stale.",
+  "thresholds": {
+    "high": 100,
+    "low": 100,
+    "break": 100
+  },
+  "equivalents": {}
+}

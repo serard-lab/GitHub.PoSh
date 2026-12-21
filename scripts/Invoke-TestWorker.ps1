@@ -1,26 +1,26 @@
-#requires -Version 7.6
+#requires -Version 7.7
 <#
 .SYNOPSIS
-Runs the offline companion suite and saves every terminal outcome.
+Runs the offline companion suite (mutation testing is separate) and saves every terminal outcome.
 .PARAMETER RunDirectory
 Owned report directory.
-.PARAMETER CoreManifest
-Selected QuietCli Core dependency.
-.PARAMETER SkipMutation
-Explicitly limited development scope.
 #>
-param([string]$RunDirectory, [string]$CoreManifest, [switch]$SkipMutation)
+param([string]$RunDirectory)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'RunState.ps1')
 $root = Split-Path $PSScriptRoot -Parent
 $state = @{ Project = 'FrenchExDev2.GitHub.PoSh + FrenchExDev2.GitHub.Tests.PoSh'; Task = 'Offline qualification'; Workspace = $root; ProjectDirectory = (Join-Path $root 'FrenchExDev2.GitHub.PoSh') + ' | ' + (Join-Path $root 'FrenchExDev2.GitHub.Tests.PoSh'); Platform = [Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier; ProcessId = $PID; StartedUtc = [DateTimeOffset]::UtcNow; FinishedUtc = $null; Passed = 0; Failed = 0; State = 'Running'; Case = 'Import'; Error = $null }
 $result = $null
+$coreIdentity = $null
 $sourceIdentity = @()
 try {
     $sourceIdentity = @(Get-ChildItem $root -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Sort-Object FullName | ForEach-Object { @{ Path = [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/'); SHA256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash } })
     Write-GitHubRunJson (Join-Path $RunDirectory 'status.json') $state
-    . (Join-Path $PSScriptRoot 'Import-Workspace.ps1') -CoreManifest $CoreManifest
-    $result = Invoke-GitHubFixtureTests -RunDirectory $RunDirectory -CoreManifest $CoreManifest -SkipMutation:$SkipMutation -OnProgress {
+    . (Join-Path $PSScriptRoot 'Import-Workspace.ps1')
+    $core = Get-Module Quietly -ErrorAction Stop
+    $coreManifest = Join-Path $core.ModuleBase 'Quietly.psd1'
+    $coreIdentity = @{ Version = $core.Version.ToString(); Path = $core.Path; Manifest = $coreManifest; ManifestSHA256 = (Get-FileHash $coreManifest -Algorithm SHA256).Hash }
+    $result = Invoke-GitHubFixtureTests -RunDirectory $RunDirectory -OnProgress {
         param($case)
         $state.Case = $case.Name
         if ($case.Passed) { $state.Passed++ } else { $state.Failed++ }
@@ -39,7 +39,7 @@ finally {
             }
         }
     }
-    Write-GitHubRunJson (Join-Path $RunDirectory 'summary.json') @{ State = $state; Results = $result; Source = $sourceIdentity; Runtime = @{ PowerShell = $PSVersionTable.PSVersion.ToString(); Clr = [Environment]::Version.ToString(); CoreManifest = $CoreManifest; CoreManifestSHA256 = $(if (Test-Path $CoreManifest) { (Get-FileHash $CoreManifest -Algorithm SHA256).Hash } else { $null }) } }
+    Write-GitHubRunJson (Join-Path $RunDirectory 'summary.json') @{ State = $state; Results = $result; Source = $sourceIdentity; Runtime = @{ PowerShell = $PSVersionTable.PSVersion.ToString(); Clr = [Environment]::Version.ToString(); Core = $coreIdentity; PSModulePath = $env:PSModulePath } }
     Write-GitHubRunSummary $RunDirectory $state
     Write-GitHubRunJson (Join-Path $RunDirectory 'status.json') $state
 }
